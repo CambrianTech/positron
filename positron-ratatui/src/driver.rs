@@ -6,11 +6,14 @@ use std::io;
 
 use positron_core::{Host, Renderer, ViewState};
 use ratatui::backend::{Backend, CrosstermBackend};
-use ratatui::crossterm::event::{self, Event, KeyEvent, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEvent, KeyEventKind, MouseEvent,
+};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
+use ratatui::layout::Rect;
 use ratatui::widgets::Widget;
 use ratatui::Terminal;
 
@@ -33,18 +36,35 @@ where
     Ok(())
 }
 
-/// The one dispatch decision: map a key to a command, hand it to the
-/// substrate (`apply`), and store any state the substrate hands back.
+/// One thing a person did at the terminal: a key press or a mouse event.
+/// [`drive_inputs`] takes a sequence of these, so a headless test can click as
+/// well as type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    /// A key press.
+    Key(KeyEvent),
+    /// A click, drag, move or wheel turn, in terminal cells.
+    Mouse(MouseEvent),
+}
+
+/// The one dispatch decision: map an input to a command, hand it to the
+/// substrate (`apply`), and store any state the substrate hands back. `area`
+/// is the surface as last drawn, which a mouse map hit-tests against.
 fn step<S, R, C>(
     host: &mut TerminalHost<S, R, C>,
-    key: KeyEvent,
+    input: Input,
+    area: Rect,
     apply: &mut impl FnMut(C) -> Option<S>,
 ) where
     S: ViewState,
     R: Renderer<S>,
     R::Output: Widget,
 {
-    if let Some(command) = host.on_event(key) {
+    let command = match input {
+        Input::Key(key) => host.on_event(key),
+        Input::Mouse(mouse) => host.on_mouse(mouse, area),
+    };
+    if let Some(command) = command {
         if let Some(next) = apply(command) {
             host.on_state(next);
         }
@@ -63,6 +83,24 @@ pub fn drive<B, S, R, C>(
     terminal: &mut Terminal<B>,
     host: &mut TerminalHost<S, R, C>,
     events: impl IntoIterator<Item = KeyEvent>,
+    apply: impl FnMut(C) -> Option<S>,
+) -> io::Result<()>
+where
+    B: Backend,
+    S: ViewState,
+    R: Renderer<S>,
+    R::Output: Widget,
+{
+    drive_inputs(terminal, host, events.into_iter().map(Input::Key), apply)
+}
+
+/// [`drive`] for keys **and** the mouse: the same headless loop over
+/// [`Input`]s. A mouse input reaches the host's mouse map with the terminal's
+/// current area, exactly as the live loop hands it over.
+pub fn drive_inputs<B, S, R, C>(
+    terminal: &mut Terminal<B>,
+    host: &mut TerminalHost<S, R, C>,
+    inputs: impl IntoIterator<Item = Input>,
     mut apply: impl FnMut(C) -> Option<S>,
 ) -> io::Result<()>
 where
@@ -72,11 +110,17 @@ where
     R::Output: Widget,
 {
     redraw(terminal, host)?;
-    for key in events {
-        step(host, key, &mut apply);
+    for input in inputs {
+        step(host, input, surface(terminal)?, &mut apply);
         redraw(terminal, host)?;
     }
     Ok(())
+}
+
+/// The whole surface, as [`redraw`] fills it.
+fn surface<B: Backend>(terminal: &Terminal<B>) -> io::Result<Rect> {
+    let size = terminal.size()?;
+    Ok(Rect::new(0, 0, size.width, size.height))
 }
 
 /// What the live loop should do with one terminal event. Extracting this as a
@@ -86,11 +130,11 @@ where
 enum LoopAction {
     /// A quit key fired — leave the loop.
     Quit,
-    /// A key press to dispatch through [`step`].
-    Dispatch(KeyEvent),
+    /// A key press or a mouse event to dispatch through [`step`].
+    Dispatch(Input),
     /// Something changed the surface size — redraw only.
     Redraw,
-    /// Not our concern (key release, mouse, paste, focus).
+    /// Not our concern (key release, paste, focus).
     Ignore,
 }
 
@@ -104,9 +148,12 @@ fn classify(event: Event, quit_on: &impl Fn(&KeyEvent) -> bool) -> LoopAction {
             if quit_on(&key) {
                 LoopAction::Quit
             } else {
-                LoopAction::Dispatch(key)
+                LoopAction::Dispatch(Input::Key(key))
             }
         }
+        // A keyboard-only host never sees these: the live driver turns mouse
+        // reporting on only for a host that maps it.
+        Event::Mouse(mouse) => LoopAction::Dispatch(Input::Mouse(mouse)),
         Event::Resize(_, _) => LoopAction::Redraw,
         _ => LoopAction::Ignore,
     }
@@ -134,6 +181,10 @@ where
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
+    let takes_mouse = host.takes_mouse();
+    if takes_mouse {
+        execute!(stdout, EnableMouseCapture)?;
+    }
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
 
     host.on_state(initial);
@@ -145,6 +196,9 @@ where
     // root cause ("fail loud and NAME the cause").
     let restore = (|| -> io::Result<()> {
         disable_raw_mode()?;
+        if takes_mouse {
+            execute!(terminal.backend_mut(), DisableMouseCapture)?;
+        }
         execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
         terminal.show_cursor()
     })();
@@ -167,8 +221,8 @@ where
     loop {
         match classify(event::read()?, quit_on) {
             LoopAction::Quit => return Ok(()),
-            LoopAction::Dispatch(key) => {
-                step(host, key, apply);
+            LoopAction::Dispatch(input) => {
+                step(host, input, surface(terminal)?, apply);
                 redraw(terminal, host)?;
             }
             LoopAction::Redraw => redraw(terminal, host)?,
@@ -180,7 +234,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 
     fn press(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new_with_kind(
@@ -201,7 +255,7 @@ mod tests {
     #[test]
     fn classify_gates_press_quit_resize_and_ignores_the_rest() {
         match classify(press(KeyCode::Up), &is_quit) {
-            LoopAction::Dispatch(key) => assert_eq!(key.code, KeyCode::Up),
+            LoopAction::Dispatch(Input::Key(key)) => assert_eq!(key.code, KeyCode::Up),
             other => panic!("expected Dispatch(Up), got {other:?}"),
         }
         assert_eq!(classify(press(KeyCode::Esc), &is_quit), LoopAction::Quit);
@@ -218,5 +272,21 @@ mod tests {
             LoopAction::Redraw
         );
         assert_eq!(classify(Event::FocusGained, &is_quit), LoopAction::Ignore);
+    }
+
+    // what this catches: a mouse event being dropped (the old behaviour) or
+    // mistaken for a quit — it must dispatch as a mouse input, untouched.
+    #[test]
+    fn classify_dispatches_a_mouse_event_as_a_mouse_input() {
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 7,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            classify(Event::Mouse(click), &is_quit),
+            LoopAction::Dispatch(Input::Mouse(click))
+        );
     }
 }

@@ -14,7 +14,8 @@
 //! - [`render_to_buffer`] — project a [`ViewState`] into a headless [`Buffer`]
 //!   (the primitive both loops and all tests build on).
 //! - [`TerminalHost`] — the [`Host`](positron_core::Host) impl: state-down via
-//!   `on_state`, event-up via a key map.
+//!   `on_state`, event-up via a key map and, where the consumer gives one, a
+//!   mouse map handed the area the surface was drawn into.
 //! - [`drive`] / [`run_crossterm`] — the render/event loop, headless-testable
 //!   and live-TTY respectively.
 //!
@@ -26,7 +27,7 @@
 mod driver;
 mod host;
 
-pub use driver::{drive, run_crossterm};
+pub use driver::{drive, drive_inputs, run_crossterm, Input};
 pub use host::TerminalHost;
 
 use positron_core::{Renderer, ViewState};
@@ -193,5 +194,65 @@ mod tests {
             terminal.backend().buffer(),
             &Buffer::with_lines(["counter = 1 (rev 6) "])
         );
+    }
+
+    // what this catches: the mouse half of event-up. A click reaches the mouse
+    // map WITH the drawn surface's area (so the consumer hit-tests against the
+    // layout its renderer used), keys and clicks interleave through one loop,
+    // and a keyboard-only host ignores the mouse instead of failing.
+    #[test]
+    fn drive_inputs_threads_clicks_with_the_drawn_area_alongside_keys() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let click = |column: u16| {
+            Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        // Left half of the surface decrements, right half increments: the map
+        // can only tell them apart because it is handed the area.
+        let mouse_map = |mouse: MouseEvent, area: Rect| match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) if mouse.column < area.width / 2 => {
+                Some(CounterCmd::Decrement)
+            }
+            MouseEventKind::Down(MouseButton::Left) => Some(CounterCmd::Increment),
+            _ => None,
+        };
+        let mut value = 0i64;
+        let mut apply = |cmd: CounterCmd| -> Option<Counter> {
+            match cmd {
+                CounterCmd::Increment => value += 1,
+                CounterCmd::Decrement => value -= 1,
+                CounterCmd::Reset => value = 0,
+            }
+            Some(Counter { value, revision: 0 })
+        };
+        let start = Counter {
+            value: 0,
+            revision: 0,
+        };
+        let inputs = [
+            click(15),
+            click(15),
+            Input::Key(KeyCode::Up.into()),
+            click(2),
+        ];
+
+        let mut host = TerminalHost::new(CounterRenderer, key_map).with_mouse(mouse_map);
+        assert!(host.takes_mouse());
+        let mut terminal = Terminal::new(TestBackend::new(20, 1)).expect("test backend");
+        host.on_state(start.clone());
+        drive_inputs(&mut terminal, &mut host, inputs, &mut apply).expect("drive");
+        // right, right, Up, left → +1 +1 +1 -1.
+        assert_eq!(host.state().map(|c| c.value), Some(2));
+
+        let mut keys_only = TerminalHost::new(CounterRenderer, key_map);
+        assert!(!keys_only.takes_mouse());
+        keys_only.on_state(start);
+        drive_inputs(&mut terminal, &mut keys_only, [click(15)], &mut apply).expect("drive");
+        assert_eq!(keys_only.state().map(|c| c.value), Some(0));
     }
 }
