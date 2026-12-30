@@ -17,7 +17,8 @@
 //!   `on_state`, event-up via a key map and, where the consumer gives one, a
 //!   mouse map handed the area the surface was drawn into.
 //! - [`drive`] / [`run_crossterm`] — the render/event loop, headless-testable
-//!   and live-TTY respectively.
+//!   and live-TTY respectively. [`run_crossterm_ticking`] is the live loop for
+//!   a state that also changes by itself.
 //!
 //! positron owns the *contract*; this crate owns *one surface projection* of
 //! it. It knows nothing of any substrate's state or command vocabulary — it
@@ -27,7 +28,7 @@
 mod driver;
 mod host;
 
-pub use driver::{drive, drive_inputs, run_crossterm, Input};
+pub use driver::{drive, drive_inputs, run_crossterm, run_crossterm_ticking, Input};
 pub use host::TerminalHost;
 
 use positron_core::{Renderer, ViewState};
