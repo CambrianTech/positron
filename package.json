@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "description": "npm workspaces root for positron's TypeScript packages (@positron/core, @positron/lit). The Rust crates are the source of truth; these packages project the contract to TS consumers.",
-  "license": "MIT",
+  "license": "MIT OR Apache-2.0",
   "type": "module",
   "workspaces": [
     "npm/*"

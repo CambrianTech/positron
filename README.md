@@ -120,4 +120,9 @@ the substrate's `Commands`/`Events` begin.
 
 ## License
 
-MIT (matching cambriantech's house pattern).
+Dual licensed, at your option, under either:
+
+- the MIT license ([LICENSE-MIT](LICENSE-MIT)), or
+- the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)).
+
+Unless you say otherwise, a contribution you submit is licensed the same way, with no additional terms.

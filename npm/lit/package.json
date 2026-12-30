@@ -2,7 +2,7 @@
   "name": "@positron/lit",
   "version": "0.1.1",
   "description": "Positron Lit DOM renderer — LitRenderer<S> (Renderer<S, TemplateResult>) + LitHost over @positron/core. The web/DOM outlier of the same contract the wgpu backend implements for the GPU.",
-  "license": "MIT",
+  "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/CambrianTech/positron.git",
