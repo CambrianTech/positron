@@ -3,6 +3,7 @@
 //! [`redraw`], so the state-down/event-up decision lives in exactly one place.
 
 use std::io;
+use std::time::{Duration, Instant};
 
 use positron_core::{Host, Renderer, ViewState};
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -170,8 +171,82 @@ fn classify(event: Event, quit_on: &impl Fn(&KeyEvent) -> bool) -> LoopAction {
 pub fn run_crossterm<S, R, C>(
     host: &mut TerminalHost<S, R, C>,
     initial: S,
+    apply: impl FnMut(C) -> Option<S>,
+    quit_on: impl Fn(&KeyEvent) -> bool,
+) -> io::Result<()>
+where
+    S: ViewState,
+    R: Renderer<S>,
+    R::Output: Widget,
+{
+    run_live(host, initial, apply, quit_on, None)
+}
+
+/// [`run_crossterm`] for a state that also changes **by itself**: a view that
+/// follows a log, a clock, a job's progress. Every `every`, with or without
+/// input, the loop asks `refresh` for the state as it now stands; `Some` is
+/// stored and drawn, `None` means nothing changed and nothing is redrawn.
+///
+/// This is still state-down: `refresh` is the substrate speaking unprompted,
+/// where `apply` is the substrate answering a command. A consumer whose
+/// commands also change what `refresh` reads keeps both in one place it owns.
+/// Input is never starved by the tick, nor the tick by input: a burst of keys
+/// still refreshes on time.
+pub fn run_crossterm_ticking<S, R, C>(
+    host: &mut TerminalHost<S, R, C>,
+    initial: S,
+    apply: impl FnMut(C) -> Option<S>,
+    quit_on: impl Fn(&KeyEvent) -> bool,
+    every: Duration,
+    mut refresh: impl FnMut() -> Option<S>,
+) -> io::Result<()>
+where
+    S: ViewState,
+    R: Renderer<S>,
+    R::Output: Widget,
+{
+    let tick = Tick {
+        every,
+        refresh: &mut refresh,
+    };
+    run_live(host, initial, apply, quit_on, Some(tick))
+}
+
+/// The substrate speaking unprompted: how often to ask, and whom.
+struct Tick<'t, S> {
+    every: Duration,
+    refresh: &'t mut dyn FnMut() -> Option<S>,
+}
+
+/// How long the loop may still wait for input before the next tick is due.
+/// Zero once it is due, so a late tick fires at once instead of never.
+fn until_tick(every: Duration, since_last: Duration) -> Duration {
+    every.saturating_sub(since_last)
+}
+
+/// One tick: ask for the state as it now stands and store it if there is one.
+/// Returns whether the surface needs redrawing.
+fn tick<S, R, C>(host: &mut TerminalHost<S, R, C>, refresh: &mut dyn FnMut() -> Option<S>) -> bool
+where
+    S: ViewState,
+    R: Renderer<S>,
+    R::Output: Widget,
+{
+    match refresh() {
+        Some(next) => {
+            host.on_state(next);
+            true
+        }
+        None => false,
+    }
+}
+
+fn run_live<S, R, C>(
+    host: &mut TerminalHost<S, R, C>,
+    initial: S,
     mut apply: impl FnMut(C) -> Option<S>,
     quit_on: impl Fn(&KeyEvent) -> bool,
+    tick: Option<Tick<'_, S>>,
 ) -> io::Result<()>
 where
     S: ViewState,
@@ -188,7 +263,7 @@ where
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
 
     host.on_state(initial);
-    let result = run_loop(&mut terminal, host, &mut apply, &quit_on);
+    let result = run_loop(&mut terminal, host, &mut apply, &quit_on, tick);
 
     // Restore unconditionally — a live loop that leaves the terminal in raw
     // mode is worse than the error that got us here. `result.and(restore)`
@@ -210,6 +285,7 @@ fn run_loop<B, S, R, C>(
     host: &mut TerminalHost<S, R, C>,
     apply: &mut impl FnMut(C) -> Option<S>,
     quit_on: &impl Fn(&KeyEvent) -> bool,
+    mut ticking: Option<Tick<'_, S>>,
 ) -> io::Result<()>
 where
     B: Backend,
@@ -218,7 +294,22 @@ where
     R::Output: Widget,
 {
     redraw(terminal, host)?;
+    let mut last_tick = Instant::now();
     loop {
+        // With no tick the loop blocks on input, as it always has. With one it
+        // waits only until the tick is due, and an expired wait IS the tick.
+        if let Some(ticking) = ticking.as_mut() {
+            // Due is checked before input is looked at, so a stream of input
+            // cannot hold a tick off.
+            let left = until_tick(ticking.every, last_tick.elapsed());
+            if left.is_zero() || !event::poll(left)? {
+                last_tick = Instant::now();
+                if tick(host, ticking.refresh) {
+                    redraw(terminal, host)?;
+                }
+                continue;
+            }
+        }
         match classify(event::read()?, quit_on) {
             LoopAction::Quit => return Ok(()),
             LoopAction::Dispatch(input) => {
@@ -272,6 +363,45 @@ mod tests {
             LoopAction::Redraw
         );
         assert_eq!(classify(Event::FocusGained, &is_quit), LoopAction::Ignore);
+    }
+
+    // what this catches: the two ways a tick goes wrong in the live loop —
+    // waiting a full period again after a late tick (so it never catches up),
+    // and a refresh that reports "nothing changed" still replacing the state
+    // or forcing a redraw.
+    #[test]
+    fn a_tick_is_due_on_time_and_stores_only_a_state_that_changed() {
+        use positron_core::Host;
+        use ratatui::widgets::Paragraph;
+
+        let every = Duration::from_millis(500);
+        assert_eq!(
+            until_tick(every, Duration::from_millis(200)),
+            Duration::from_millis(300)
+        );
+        assert_eq!(until_tick(every, Duration::from_secs(3)), Duration::ZERO);
+
+        #[derive(Debug, Clone, PartialEq)]
+        struct Clock(u64);
+        impl ViewState for Clock {
+            fn kind(&self) -> &'static str {
+                "clock"
+            }
+        }
+        struct Face;
+        impl Renderer<Clock> for Face {
+            type Output = Paragraph<'static>;
+            fn render(&self, state: &Clock) -> Paragraph<'static> {
+                Paragraph::new(state.0.to_string())
+            }
+        }
+        let mut host: TerminalHost<Clock, Face, ()> = TerminalHost::new(Face, |_| None);
+        host.on_state(Clock(1));
+
+        assert!(tick(&mut host, &mut || Some(Clock(2))));
+        assert_eq!(host.state(), Some(&Clock(2)));
+        assert!(!tick(&mut host, &mut || None));
+        assert_eq!(host.state(), Some(&Clock(2)));
     }
 
     // what this catches: a mouse event being dropped (the old behaviour) or
