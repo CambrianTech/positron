@@ -2,7 +2,7 @@
 
 use positron_core::{Host, Renderer, ViewState};
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::KeyEvent;
+use ratatui::crossterm::event::{KeyEvent, MouseEvent};
 use ratatui::layout::Rect;
 use ratatui::widgets::Widget;
 
@@ -11,6 +11,12 @@ use ratatui::widgets::Widget;
 /// single concrete type per `(S, R, C)` — and aliased here so the field type
 /// reads plainly instead of tripping `clippy::type_complexity`.
 type KeyMap<C> = Box<dyn FnMut(KeyEvent) -> Option<C>>;
+
+/// A mouse map lowers a terminal mouse event to an optional consumer command.
+/// It is handed the surface's area as last drawn, because what a click means
+/// depends on where the renderer put things — layout is a renderer concern, so
+/// the consumer hit-tests against the same area its renderer drew into.
+type MouseMap<C> = Box<dyn FnMut(MouseEvent, Rect) -> Option<C>>;
 
 /// A [`Host`] that renders a [`ViewState`] to a ratatui terminal and maps
 /// terminal key presses back to a consumer-defined command type.
@@ -33,6 +39,7 @@ where
     renderer: R,
     state: Option<S>,
     key_map: KeyMap<C>,
+    mouse_map: Option<MouseMap<C>>,
 }
 
 impl<S, R, C> TerminalHost<S, R, C>
@@ -48,7 +55,33 @@ where
             renderer,
             state: None,
             key_map: Box::new(key_map),
+            mouse_map: None,
         }
+    }
+
+    /// Also take the mouse: clicks, drags and the wheel reach `mouse_map`
+    /// with the area the surface was last drawn into. Without this the host is
+    /// keyboard-only and the live driver leaves the terminal's mouse reporting
+    /// off, so the terminal's own text selection keeps working.
+    #[must_use]
+    pub fn with_mouse(
+        mut self,
+        mouse_map: impl FnMut(MouseEvent, Rect) -> Option<C> + 'static,
+    ) -> Self {
+        self.mouse_map = Some(Box::new(mouse_map));
+        self
+    }
+
+    /// Whether this host maps mouse events ([`with_mouse`](Self::with_mouse)).
+    /// The live driver asks before turning the terminal's mouse reporting on.
+    pub fn takes_mouse(&self) -> bool {
+        self.mouse_map.is_some()
+    }
+
+    /// Event-up for the mouse: run the mouse map, if there is one. `area` is
+    /// the surface as last drawn. A keyboard-only host yields `None`.
+    pub fn on_mouse(&mut self, mouse: MouseEvent, area: Rect) -> Option<C> {
+        self.mouse_map.as_mut().and_then(|map| map(mouse, area))
     }
 
     /// The latest state, or `None` before the first [`Host::on_state`].
